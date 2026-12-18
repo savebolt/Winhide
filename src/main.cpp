@@ -398,9 +398,76 @@ int doSet(const Args& args) {
     return pickerFlow(false, args.contains);
 }
 
+int silentToggleNoGui() {
+    g_silent = true;
+    Target target;
+    std::wstring dummy;
+    if (!loadConfig(target, dummy)) return kExitNotFound;
+    auto windows = resolve(target);
+    if (windows.empty()) return kExitNotFound;
+    bool anyShown = false;
+    for (auto& w : windows) if (!w.minimized) anyShown = true;
+    for (auto& w : windows) {
+        if (anyShown) minimizeWindow(w.hwnd);
+        else restoreWindow(w.hwnd);
+    }
+    return kExitOk;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    // Fase yang diminta:
+    // -mwindows app gak sinkron dengan cmd pipe itu normal.
+    // Tapi PowerShell dengan AttachConsole seharusnya tetap print.
+    // Hybrid fix: jangan pake AttachConsole detection kalau bare, langsung silent.
+
+    bool bareLaunch = (argc <= 1);
+
+    if (bareLaunch) {
+        // Explorer double-click / hotkey / shortcut tanpa args -> LANGSUNG silent
+        // Tanpa coba AttachConsole dulu -> 0 frame flash beneran
+        return silentToggleNoGui();
+    }
+
+    // Kalau sampai sini berarti ada args -> coba attach ke parent console (pwsh/cmd)
+    bool hasParentConsole = false;
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        hasParentConsole = true;
+        // Sync manual stdin/out ke parent console
+        FILE* f = nullptr;
+        freopen_s(&f, "CONOUT$", "w", stdout);
+        freopen_s(&f, "CONOUT$", "w", stderr);
+        freopen_s(&f, "CONIN$", "r", stdin);
+        std::ios::sync_with_stdio();
+        // Flush mode unbuffered biar keluar langsung
+        setvbuf(stdout, nullptr, _IONBF, 0);
+        setvbuf(stderr, nullptr, _IONBF, 0);
+    } else {
+        // Args ada tapi no parent console (e.g. Run dialog, shortcut dengan --show)
+        // -> Tetap silent, no GUI
+        bool needsConsole = false;
+        for (int i = 1; i < argc; i++) {
+            std::wstring a = argv[i];
+            if (a == L"--help" || a == L"--list" || a == L"--status" || a == L"--set") {
+                needsConsole = true; break;
+            }
+        }
+        if (!needsConsole) {
+            g_silent = true; // --show/--hide tanpa console = silent toggle, 0 flash
+        } else {
+            // User minta output tapi tanpa console -> alloc console (akan ada flash, tapi ini edge case)
+            AllocConsole();
+            FILE* f = nullptr;
+            freopen_s(&f, "CONOUT$", "w", stdout);
+            freopen_s(&f, "CONOUT$", "w", stderr);
+            freopen_s(&f, "CONIN$", "r", stdin);
+            std::ios::sync_with_stdio();
+            setvbuf(stdout, nullptr, _IONBF, 0);
+            setvbuf(stderr, nullptr, _IONBF, 0);
+        }
+    }
+
     initConsole();
 
     Args args;

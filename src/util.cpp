@@ -6,6 +6,7 @@
 #include <cwctype>
 
 bool g_color = false;
+bool g_silent = false;
 
 std::string toUtf8(const std::wstring& w) {
     if (w.empty()) return {};
@@ -78,6 +79,7 @@ std::wstring padRight(const std::wstring& s, size_t width) {
 }
 
 void initConsole() {
+    if (g_silent) return;
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
 
@@ -89,23 +91,47 @@ void initConsole() {
 }
 
 void print(const std::wstring& s) {
+    if (g_silent) return;
     std::string u = toUtf8(s);
-    if (!u.empty()) fwrite(u.data(), 1, u.size(), stdout);
+    if (u.empty()) return;
+    // Manual sync: try WriteFile to attached console, fallback to fwrite
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (h && h != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        // Try console handle write
+        if (WriteFile(h, u.data(), (DWORD)u.size(), &written, nullptr)) {
+            // ok
+        } else {
+            fwrite(u.data(), 1, u.size(), stdout);
+        }
+    } else {
+        fwrite(u.data(), 1, u.size(), stdout);
+    }
     fflush(stdout);
 }
 
 void println(const std::wstring& s) {
+    if (g_silent) return;
     print(s + L"\n");
 }
 
 void eprintln(const std::wstring& s) {
-    std::string u = toUtf8(s);
-    if (!u.empty()) fwrite(u.data(), 1, u.size(), stderr);
-    fwrite("\n", 1, 1, stderr);
+    if (g_silent) return;
+    std::string u = toUtf8(s + L"\n");
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    if (h && h != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        if (!WriteFile(h, u.data(), (DWORD)u.size(), &written, nullptr)) {
+            fwrite(u.data(), 1, u.size(), stderr);
+        }
+    } else {
+        fwrite(u.data(), 1, u.size(), stderr);
+    }
     fflush(stderr);
 }
 
 void printlnErr(const std::wstring& s) {
+    if (g_silent) return;
     eprintln(s);
 }
 

@@ -4,6 +4,7 @@
 
 // Console / encoding helpers.
 extern bool g_color;
+extern bool g_silent;
 
 std::string toUtf8(const std::wstring& w);
 std::wstring fromUtf8(const std::string& s);
