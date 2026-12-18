@@ -156,10 +156,30 @@ bool parseArgs(int argc, wchar_t** argv, Args& args, std::wstring& error) {
 }
 
 bool readLine(std::wstring& out) {
-    std::string raw;
-    if (!std::getline(std::cin, raw)) return false;
-    if (!raw.empty() && raw.back() == '\r') raw.pop_back();
-    out = fromUtf8(raw);
+    // GUI app with AttachConsole: use ReadConsoleW directly from CONIN$
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    if (hIn == nullptr || hIn == INVALID_HANDLE_VALUE) {
+        // Fallback to cin
+        std::string raw;
+        if (!std::getline(std::cin, raw)) return false;
+        if (!raw.empty() && raw.back() == '\r') raw.pop_back();
+        out = fromUtf8(raw);
+        return true;
+    }
+    wchar_t buf[1024];
+    DWORD read = 0;
+    if (!ReadConsoleW(hIn, buf, 1023, &read, nullptr) || read == 0) {
+        // Fallback: try cin
+        std::string raw;
+        if (!std::getline(std::cin, raw)) return false;
+        if (!raw.empty() && raw.back() == '\r') raw.pop_back();
+        out = fromUtf8(raw);
+        return true;
+    }
+    std::wstring line(buf, read);
+    // Trim CR/LF
+    while (!line.empty() && (line.back() == L'\r' || line.back() == L'\n')) line.pop_back();
+    out = line;
     return true;
 }
 
@@ -378,7 +398,16 @@ int doSet(const Args& args) {
         }
         const WindowInfo& w = rows[(size_t)args.index - 1];
         Target target{w.process, w.title, args.contains, w.cls};
-        return saveAsDefault(target) ? kExitOk : kExitNotFound;
+        // --set N: auto-save tanpa prompt [Y/n] (fix cmd.exe GUI app non-blocking issue)
+        // Prompt bikin "y" dimakan cmd, bukan app. Jadi langsung save.
+        println(L"  Target: " + bold(describeTarget(target)));
+        std::wstring error;
+        if (!saveConfig(target, error)) {
+            eprintln(L"  Failed to save: " + error);
+            return kExitNotFound;
+        }
+        println(L"  Saved to " + dim(configPath()));
+        return kExitOk;
     }
 
     if (args.hasProcess || args.hasTitle) {
@@ -392,7 +421,15 @@ int doSet(const Args& args) {
             println(dim(L"  Note: " + std::to_wstring(matches.size()) +
                         L" windows match; all of them will be toggled together."));
         }
-        return saveAsDefault(target) ? kExitOk : kExitNotFound;
+        // --set --process also auto-save without prompt for GUI app compatibility
+        println(L"  Target: " + bold(describeTarget(target)));
+        std::wstring error;
+        if (!saveConfig(target, error)) {
+            eprintln(L"  Failed to save: " + error);
+            return kExitNotFound;
+        }
+        println(L"  Saved to " + dim(configPath()));
+        return kExitOk;
     }
 
     return pickerFlow(false, args.contains);
@@ -417,46 +454,50 @@ int silentToggleNoGui() {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    // Fase yang diminta:
-    // -mwindows app gak sinkron dengan cmd pipe itu normal.
-    // Tapi PowerShell dengan AttachConsole seharusnya tetap print.
-    // Hybrid fix: jangan pake AttachConsole detection kalau bare, langsung silent.
+    // Fix: bare launch perlu bedain Explorer vs Terminal
+    // Explorer double-click (no parent console) -> 0 flash silent toggle
+    // Terminal bare (has parent console) -> CLI picker (init console & prompt)
 
     bool bareLaunch = (argc <= 1);
-
-    if (bareLaunch) {
-        // Explorer double-click / hotkey / shortcut tanpa args -> LANGSUNG silent
-        // Tanpa coba AttachConsole dulu -> 0 frame flash beneran
-        return silentToggleNoGui();
-    }
-
-    // Kalau sampai sini berarti ada args -> coba attach ke parent console (pwsh/cmd)
     bool hasParentConsole = false;
+
+    // Try to detect parent console. If can't -> Explorer launch.
+    // IMPORTANT: Don't do bare silent before checking parent, else cmd --set input breaks.
     if (AttachConsole(ATTACH_PARENT_PROCESS)) {
         hasParentConsole = true;
-        // Sync manual stdin/out ke parent console
+        // Sync manual stdin/out ke parent console - unbuffered for prompt to work
         FILE* f = nullptr;
         freopen_s(&f, "CONOUT$", "w", stdout);
         freopen_s(&f, "CONOUT$", "w", stderr);
         freopen_s(&f, "CONIN$", "r", stdin);
         std::ios::sync_with_stdio();
-        // Flush mode unbuffered biar keluar langsung
         setvbuf(stdout, nullptr, _IONBF, 0);
         setvbuf(stderr, nullptr, _IONBF, 0);
-    } else {
-        // Args ada tapi no parent console (e.g. Run dialog, shortcut dengan --show)
-        // -> Tetap silent, no GUI
+    }
+
+    if (bareLaunch) {
+        if (!hasParentConsole) {
+            // True Explorer / hotkey / taskbar launch -> 0 flash silent
+            return silentToggleNoGui();
+        }
+        // Bare but has parent console -> fall through to CLI picker flow
+        // Keep attached state, don't FreeConsole
+    }
+
+    if (!hasParentConsole) {
+        // Has args but no parent console (shortcut with --hide, Run dialog, etc)
         bool needsConsole = false;
         for (int i = 1; i < argc; i++) {
             std::wstring a = argv[i];
-            if (a == L"--help" || a == L"--list" || a == L"--status" || a == L"--set") {
+            if (a == L"--help" || a == L"--list" || a == L"--status" || a == L"--set" || a == L"-h" || a == L"-l" || a == L"-s") {
                 needsConsole = true; break;
             }
         }
         if (!needsConsole) {
-            g_silent = true; // --show/--hide tanpa console = silent toggle, 0 flash
+            // --show/--hide/--process without console -> silent, 0 flash
+            g_silent = true;
         } else {
-            // User minta output tapi tanpa console -> alloc console (akan ada flash, tapi ini edge case)
+            // Needs output but no console (Run dialog with --list) -> Alloc new console
             AllocConsole();
             FILE* f = nullptr;
             freopen_s(&f, "CONOUT$", "w", stdout);
@@ -465,6 +506,7 @@ int wmain(int argc, wchar_t** argv) {
             std::ios::sync_with_stdio();
             setvbuf(stdout, nullptr, _IONBF, 0);
             setvbuf(stderr, nullptr, _IONBF, 0);
+            hasParentConsole = true;
         }
     }
 
